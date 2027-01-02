@@ -219,7 +219,7 @@ function publicBox(box: FakeBox): Record<string, unknown> {
     status: box.status,
     createdAt: "2027-01-01T00:00:00Z",
     capabilities: [],
-    ...(box.memoryMB ? { resources: { memoryMB: box.memoryMB } } : {}),
+    ...(box.memoryMB ? { resources: { memoryMB: box.memoryMB } } : { resources: { memoryMB: 2048 } }),
     ...(box.egressPolicy ? { egressPolicy: box.egressPolicy } : {}),
   };
 }
@@ -302,4 +302,45 @@ test("tangle maps a deny-all turn policy and a memory size onto create", async (
   assert.deepEqual(lastCreate?.egressPolicy, { mode: "blocked" });
   await sandbox.destroyScope?.(sized);
   await sandbox.teardown(handle, { destroy: true });
+});
+
+test("tangle parks with stop, resumes on the next open, and deletes on destroy", async () => {
+  const sandbox = loadTangle({ TANGLE_API_KEY: TOKEN, TANGLE_BASE_URL: serverUrl });
+  assert.ok(sandbox);
+  const parked = "sandbox-tangle-park";
+  const handle = await sandbox.provision(parked);
+  await sandbox.writeFile(handle, "parked.txt", "still here");
+  await sandbox.teardown(handle);
+  const stopped = [...boxes.values()].find((box) => box.name === handle.id);
+  assert.equal(stopped?.status, "stopped");
+  const status = await sandbox.computerStatus?.(parked);
+  assert.equal(status?.lifecycleState, "paused");
+  assert.equal(status?.guestResponsive, false);
+  const again = await sandbox.provision(parked);
+  assert.equal([...boxes.values()].find((box) => box.name === handle.id)?.status, "running");
+  assert.equal(await sandbox.readFile(again, "parked.txt"), "still here");
+  await sandbox.teardown(again, { keepWarm: true });
+  assert.equal([...boxes.values()].find((box) => box.name === handle.id)?.status, "running");
+  await sandbox.teardown(again, { destroy: true });
+  assert.equal(
+    [...boxes.values()].some((box) => box.name === handle.id && box.status !== "deleted"),
+    false,
+  );
+});
+
+test("tangle refuses a memory change after create", async () => {
+  const sandbox = loadTangle({ TANGLE_API_KEY: TOKEN, TANGLE_BASE_URL: serverUrl });
+  assert.ok(sandbox);
+  const sized = "sandbox-tangle-resize";
+  const handle = await sandbox.provision(sized, { memoryGb: 4 });
+  assert.equal((lastCreate?.resources as { memoryMB?: number } | undefined)?.memoryMB, 4096);
+  await assert.rejects(sandbox.provision(sized, { memoryGb: 8 }), /memory is fixed at create \(4096 MB\)/);
+  await assert.rejects(
+    sandbox.restartComputer?.(sized, 8) ?? Promise.resolve(),
+    /memory is fixed at create \(4096 MB\)/,
+  );
+  assert.equal([...boxes.values()].find((box) => box.name === handle.id)?.status, "running");
+  await sandbox.restartComputer?.(sized, 4);
+  assert.equal([...boxes.values()].find((box) => box.name === handle.id)?.status, "running");
+  await sandbox.destroyScope?.(sized);
 });

@@ -337,10 +337,26 @@ const provider: SandboxProvider = {
       };
     };
 
+    const readySandbox = async (found: TangleSandbox): Promise<TangleSandbox> => {
+      if (found.status === "running") return found;
+      if (found.status === "stopped") return resumeSandbox(found);
+      if (found.status === "pending" || found.status === "provisioning") return waitRunning(found.id);
+      throw new Error(`tangle sandbox ${found.id}: ${found.status}${found.error ? ` ${found.error}` : ""}`);
+    };
+
+    const refuseMemoryChange = (info: TangleSandbox, memoryGb: number | undefined): void => {
+      if (memoryGb === undefined) return;
+      const granted = existingMemoryMb(info);
+      if (granted === undefined || granted === Math.round(memoryGb * 1024)) return;
+      throw new Error(
+        `tangle sandbox ${info.name ?? info.id}: memory is fixed at create (${granted} MB); Tangle has no resize route`,
+      );
+    };
+
     const exec = async (name: string, script: string, timeoutSec: number): Promise<ExecResult> => {
       const found = await findByName(name);
       if (!found) throw new Error(`tangle sandbox ${name}: not found`);
-      const info = found.status === "running" ? found : await resumeSandbox(found);
+      const info = await readySandbox(found);
       if (timeoutSec > EXEC_SYNC_MAX_SEC)
         return execDetached(
           "tangle",
@@ -441,11 +457,7 @@ const provider: SandboxProvider = {
           if (!opts?.scratch && opts?.memoryGb) {
             const name = sandboxScopeName("qm", scope);
             const existing = await findByName(name);
-            if (existing) {
-              const createdMb = existingMemoryMb(existing);
-              if (createdMb !== undefined && createdMb !== Math.round(opts.memoryGb * 1024))
-                throw new Error(`tangle sandbox ${name}: memory is fixed at create`);
-            }
+            if (existing) refuseMemoryChange(existing, opts.memoryGb);
           }
           return await base.provision(scope, opts);
         } finally {
@@ -491,12 +503,15 @@ const provider: SandboxProvider = {
           ...(probe.code === 0 ? {} : { probeError: probe.stderr || `exit ${probe.code}` }),
         };
       },
-      restartComputer: async (scope) => {
+      restartComputer: async (scope, memoryGb) => {
         const name = sandboxScopeName("qm", scope);
         const found = await findByName(name);
         if (!found) throw new Error(`tangle sandbox ${name}: not found`);
+        refuseMemoryChange(found, memoryGb);
         if (found.status === "running") await stopById(found.id);
-        await resumeSandbox(found);
+        const current = await readSandbox(found.id);
+        if (!current) throw new Error(`tangle sandbox ${name}: not found`);
+        await resumeSandbox(current);
       },
     };
     return sandbox;
